@@ -41,9 +41,13 @@ import type {
 } from '../../Service/Satellite/SatelliteSurfaceManifestSchema.js'
 import type { JsonValue, ReadonlyDeep } from 'type-fest'
 import { stringifyError } from '@companion-app/shared/Stringify.js'
+import type { SatelliteConfigFields } from '../../Service/Satellite/SatelliteConfigFieldsSchema.js'
+import { translateSatelliteConfigFields } from '../../Service/Satellite/SatelliteConfigFields.js'
 
 export interface SatelliteDeviceInfo {
 	deviceId: string
+	serial: string
+	serialIsUnique: boolean
 	productName: string
 	socket: SatelliteSocketWrapper
 	gridSize: GridSize
@@ -53,6 +57,8 @@ export interface SatelliteDeviceInfo {
 
 	surfaceManifestFromClient: boolean
 	surfaceManifest: SatelliteSurfaceLayout
+
+	configFields: SatelliteConfigFields | undefined
 }
 export interface SatelliteTransferableValue {
 	id: string
@@ -82,6 +88,10 @@ function generateConfigFields(
 		fields.push(BrightnessConfigField)
 	}
 	fields.push(legacyRotation ? LegacyRotationConfigField : RotationConfigField, ...LockConfigFields)
+
+	if (deviceInfo.configFields && deviceInfo.configFields.length > 0) {
+		fields.push(...translateSatelliteConfigFields(deviceInfo.configFields))
+	}
 
 	for (const variable of deviceInfo.transferVariables) {
 		if (BANNED_PROPS.has(variable.id)) continue
@@ -171,6 +181,7 @@ export class SurfaceIPSatellite extends EventEmitter<SurfacePanelEvents> impleme
 	readonly #writeQueue: ImageWriteQueue<string, [ResolvedControlDefinition, DrawButtonItem]>
 
 	#config: Record<string, any>
+	readonly #configFieldIds: ReadonlySet<string>
 
 	readonly surfaceManifestFromClient: boolean
 	readonly #surfaceManifest: ReadonlyDeep<SatelliteSurfaceLayout>
@@ -188,7 +199,7 @@ export class SurfaceIPSatellite extends EventEmitter<SurfacePanelEvents> impleme
 	// Cache for generated lock images by dimension
 	readonly #lockImageCache = new Map<string, ImageResult>()
 
-	constructor(deviceInfo: SatelliteDeviceInfo, executeExpression: SurfaceExecuteExpressionFn) {
+	constructor(deviceInfo: SatelliteDeviceInfo, surfaceId: string, executeExpression: SurfaceExecuteExpressionFn) {
 		super()
 
 		this.#executeExpression = executeExpression
@@ -204,6 +215,12 @@ export class SurfaceIPSatellite extends EventEmitter<SurfacePanelEvents> impleme
 		this.#controlDefinitions = resolveControlDefinitions(deviceInfo.surfaceManifest)
 		this.#supportsLockedState = deviceInfo.supportsLockedState
 
+		this.#configFieldIds = new Set(
+			(deviceInfo.configFields ?? [])
+				.filter((f) => !BANNED_PROPS.has(f.id) && f.type !== 'static-text')
+				.map((f) => f.id)
+		)
+
 		const anyControlHasBitmap = !!this.#controlDefinitions
 			.values()
 			.find((controls) => !!controls.find((control) => !!control.style.bitmap))
@@ -211,7 +228,7 @@ export class SurfaceIPSatellite extends EventEmitter<SurfacePanelEvents> impleme
 		this.info = {
 			description: deviceInfo.productName,
 			configFields: generateConfigFields(deviceInfo, anyControlHasBitmap, this.#inputVariables, this.#outputVariables),
-			surfaceId: deviceInfo.deviceId,
+			surfaceId: surfaceId,
 			location: deviceInfo.socket.remoteAddress ?? null,
 			isRemote: true, // Satellite connections are always remote
 		}
@@ -486,6 +503,24 @@ export class SurfaceIPSatellite extends EventEmitter<SurfacePanelEvents> impleme
 		}
 
 		this.#config = config
+
+		if (this.#configFieldIds.size > 0) {
+			this.#sendDeviceConfig()
+		}
+	}
+
+	#sendDeviceConfig(): void {
+		const configValues: Record<string, unknown> = {}
+		for (const fieldId of this.#configFieldIds) {
+			configValues[fieldId] = this.#config[fieldId]
+		}
+		const encoded = Buffer.from(JSON.stringify(configValues)).toString('base64')
+		this.socket.sendMessage('DEVICE-CONFIG', null, this.deviceId, { CONFIG: encoded })
+	}
+
+	updateFirmwareUpdateInfo(firmwareUpdateUrl: string | null): void {
+		this.info.hasFirmwareUpdates = firmwareUpdateUrl ? { updaterDownloadUrl: firmwareUpdateUrl } : undefined
+		this.emit('firmwareUpdateInfo')
 	}
 
 	/**
